@@ -117,6 +117,12 @@ def main():
     )
     parser.set_defaults(resume_downloads=False)
 
+    parser.add_argument(
+        '--cookie-folder',
+        help='Custom path to cookie folder for authentication session management',
+        default=None
+    )
+
     args = parser.parse_args()
     
     try:
@@ -127,6 +133,10 @@ def main():
             print(f"Remote Path: {args.icloud_path}")
         print(f"Local Path: {args.local_path}")
         print(f"Parallel Workers: {args.max_workers}")
+        if args.cookie_folder:
+            print(f"Using custom cookie folder: {args.cookie_folder}")
+        else:
+            print(f"Using default cookie folder (or environment variable ICLOUD_COOKIE_PATH if set)")
         print("=" * 70)
 
         # Load profile patterns
@@ -149,13 +159,17 @@ def main():
             exclude_patterns=exclude_pats,
             archive_files=args.archive_files,
             use_delta_updates=args.use_delta_updates,
-            resume_downloads=args.resume_downloads
+            resume_downloads=args.resume_downloads,
+            cookie_folder=args.cookie_folder
         )
 
         # Authenticate (will prompt for password if needed)
         print("Authenticating with iCloud...")
         downloader.authenticate()
         print("Authentication successful!")
+
+        ### print('just authenticating. stop here')
+        ### sys.exit(86)
 
         # Perform the requested operation
         if args.list_shared:

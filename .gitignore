@@ -1,5 +1,6 @@
 LocalDoc/
 venv/
+.venv/
 .env
 .ropeproject
 __pycache__

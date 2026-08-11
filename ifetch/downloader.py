@@ -38,6 +38,7 @@ class DownloadManager:
         archive_files: bool = False,
         use_delta_updates: bool = False,
         resume_downloads: bool = False,
+        cookie_folder: Optional[str] = None,
     ):
         self.email = email or os.environ.get('ICLOUD_EMAIL')
         if not self.email:
@@ -61,6 +62,8 @@ class DownloadManager:
         self.include_patterns = include_patterns or []
         self.exclude_patterns = exclude_patterns or []
 
+        self.cookie_folder = cookie_folder or os.environ.get('ICLOUD_COOKIE_PATH')    
+
         # Load plugins once during instantiation
         self.plugin_manager = PluginManager()
 
@@ -73,10 +76,20 @@ class DownloadManager:
         if not self.email:
             raise ValueError("Email is required for authentication")
 
+        if not self.cookie_folder:
+            self.logger.warning("preAuthenticate:No cookie folder specified; using default location or environment variable ICLOUD_COOKIE_PATH if set")
+        else:
+            os.makedirs(self.cookie_folder, exist_ok=True)
+            self.logger.info(f"preAuthenticate:Using cookie folder: {self.cookie_folder}")  
+
         try:
-            params: Dict[str, Any] = {"apple_id": self.email.strip(), "password": None}
+            params: Dict[str, Any] = {"apple_id": self.email.strip(), "password": None, "cookie_directory": self.cookie_folder}
             if os.environ.get('ICLOUD_CHINA', '').lower() == 'true':
                 params["china_mainland"] = True
+
+            if os.environ.get('ICLOUD_COOKIE_PATH'):                                # redundant (see _init) but ensures env var takes precedence over any other setting
+                self.logger.info(f"preAuthenticate:Using cookie folder from environment variable ICLOUD_COOKIE_PATH: {os.environ.get('ICLOUD_COOKIE_PATH')}")
+                params["cookie_directory"] = os.environ.get('ICLOUD_COOKIE_PATH')
 
             self.api = PyiCloudService(**params)
 

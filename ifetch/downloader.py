@@ -11,6 +11,8 @@ from typing import Optional, List, Set, Dict, Any, Union, Tuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 from requests.adapters import HTTPAdapter
+from tqdm import tqdm
+
 from pyicloud import PyiCloudService
 from pyicloud.exceptions import (
     PyiCloudFailedLoginException,
@@ -21,6 +23,7 @@ from .models import DownloadStatus
 from .chunker import FileChunker
 from .tracker import DownloadTracker
 from .utils import can_read_file
+from .utils import sanitize_filename
 from .plugin import PluginManager
 from .versioning import VersionManager
 from .auth import (
@@ -360,6 +363,7 @@ class SyncState:
                 del self._data[key]
                 self._dirty += 1
 
+from pathvalidate import sanitize_filepath
 
 class DownloadManager:
     """Enhanced iCloud file downloader with differential updates support."""
@@ -382,12 +386,20 @@ class DownloadManager:
         password: Optional[str] = None,
         bwlimit: Optional[Union[str, BandwidthLimiter]] = None,
         skip_existing: bool = False,
+        archive_files: bool = False,
+        use_delta_updates: bool = False,
+        resume_downloads: bool = False,
+        cookie_folder: Optional[str] = None,
     ):
         self.email = email or os.environ.get('ICLOUD_EMAIL')
         if not self.email:
             raise ValueError(
                 "Email must be provided via argument or ICLOUD_EMAIL environment variable"
             )
+
+        self.archive_files = archive_files
+        self.use_delta_updates = use_delta_updates
+        self.resume_downloads = resume_downloads
 
         self.max_workers = max_workers
         self.max_retries = max_retries
@@ -421,7 +433,7 @@ class DownloadManager:
         self.include_patterns = include_patterns or []
         self.exclude_patterns = exclude_patterns or []
 
-        # Metadata fast-path: skip provably-unchanged files without opening an
+        self.cookie_folder = cookie_folder or os.environ.get('ICLOUD_COOKIE_PATH')    
         # HTTPS stream.  --no-fast-scan disables it; --force re-downloads all.
         self.fast_scan = fast_scan
         self.force = force
@@ -512,15 +524,24 @@ class DownloadManager:
         if not self.email:
             raise ValueError("Email is required for authentication")
 
+        if not self.cookie_folder:
+            self.logger.warning("preAuthenticate:No cookie folder specified; using default location or environment variable ICLOUD_COOKIE_PATH if set")
+        else:
+            os.makedirs(self.cookie_folder, exist_ok=True)
+            self.logger.info(f"preAuthenticate:Using cookie folder: {self.cookie_folder}")  
+			
         warning = self.check_session_expiry()
         if warning:
             print(warning)
 
         try:
-            params: Dict[str, Any] = {
-                "apple_id": self.email.strip(),
-                "password": self._password,
-            }
+            params: Dict[str, Any] = {"apple_id": self.email.strip(), "password": self._password, "cookie_directory": self.cookie_folder}
+            if os.environ.get('ICLOUD_CHINA', '').lower() == 'true':
+                params["china_mainland"] = True
+
+            if os.environ.get('ICLOUD_COOKIE_PATH'):                                # redundant (see _init) but ensures env var takes precedence over any other setting
+                self.logger.info(f"preAuthenticate:Using cookie folder from environment variable ICLOUD_COOKIE_PATH: {os.environ.get('ICLOUD_COOKIE_PATH')}")
+                params["cookie_directory"] = os.environ.get('ICLOUD_COOKIE_PATH')
             params.update(region_service_kwargs(self.region))
 
             self.api = PyiCloudService(**params)
@@ -1624,7 +1645,9 @@ class DownloadManager:
             self.journal.complete(local_path, remote_size)
             return True
 
-        tracker = DownloadTracker(local_path)
+        if self.resume_downloads: tracker = DownloadTracker(local_path)
+        else: tracker = None
+
         temp_path: Optional[Path] = None
         total_size = 0
 
@@ -1642,29 +1665,33 @@ class DownloadManager:
                 # download is unconditionally a full one; the finished payload
                 # replaces the directory atomically in _finalize_payload.
                 stale_package_dir = local_path.is_dir()
+				
+                if self.use_delta_updates:
+                	existing_chunks = self.chunker.get_file_chunks(local_path)
+                else:
+                    existing_chunks = [0,total_size - 1]    # the entire file
 
                 changed_ranges = self.chunker.compute_download_ranges(
                     response, local_path, force=self.force or stale_package_dir
                 )
 
-                if changed_ranges is None:
-                    # Unknown remote length -> ranged requests are impossible.
-                    # Stream the whole body sequentially instead of silently
-                    # concluding "nothing to do".
-                    return self._download_unknown_length(
+				# Unknown remote length -> ranged requests are impossible.
+                # Stream the whole body sequentially instead of silently
+                # concluding "nothing to do".
+                return self._download_unknown_length(
                         item, response, local_path, temp_path, tracker,
                         remote_path=remote_path,
-                    )
+                )
 
                 changed_ranges = self._merge_ranges(changed_ranges)
 
-                if tracker.current_position > 0:
-                    resumed_ranges = []
-                    for start, end in changed_ranges:
-                        if end < tracker.current_position:
-                            continue
-                        resumed_ranges.append((max(start, tracker.current_position), end))
-                    changed_ranges = resumed_ranges
+                    if tracker.current_position > 0:
+                        resumed_ranges = []
+                        for start, end in changed_ranges:
+                            if end < tracker.current_position:
+                                continue
+                            resumed_ranges.append((max(start, tracker.current_position), end))
+                        changed_ranges = resumed_ranges
 
                 if not changed_ranges and not self._local_file_exists(local_path):
                     # INVARIANT: "nothing to download" may only be reported as a
@@ -1751,12 +1778,19 @@ class DownloadManager:
                     except Exception:
                         pass  # Non-fatal; continue with download
 
-                with temp_path.open('r+b') as out_file:
+                with temp_path.open('r+b') as out_file, tqdm(
+                    desc=f"Updating {item.name}",
+                    total=bytes_to_download,
+                    unit='B',
+                    unit_scale=True,
+                    unit_divisor=1024
+                ) as pbar:
                     for start, end in changed_ranges:
                         chunk = self.download_chunk(response.url, start, end, item=item)
                         out_file.seek(start)
                         out_file.write(chunk)
-                        tracker.save_status(end + 1)
+                        pbar.update(len(chunk))
+                        if tracker: tracker.save_status(end + 1)
                         # Same durable write point the tracker already uses, so
                         # the journal costs no extra fsync boundary.
                         self.journal.progress(local_path, end + 1)
@@ -1799,7 +1833,7 @@ class DownloadManager:
                     status="completed",
                     changes=len(changed_ranges)
                 ))
-                tracker.cleanup()
+                if tracker: tracker.cleanup()
                 self.journal.complete(local_path, total_size)
                 self._record_sync_state(item, local_path, expanded=expanded)
                 self._record_manifest(item, local_path, temp_checksum, expanded)
@@ -1926,14 +1960,17 @@ class DownloadManager:
         capped at max_workers regardless of tree depth.
         """
         try:
-            # If file/dir is excluded by patterns, skip
-            rel_path = local_path.relative_to(self.root_path) if self.root_path else local_path
-            if not self._should_process(rel_path, is_dir=False if can_read_file(item) else True):
-                return
 
+            sanitized_local_path = sanitize_filepath(local_path)
+
+            # If file/dir is excluded by patterns, skip
+            rel_path = local_path.relative_to(self.root_path) if self.root_path else sanitized_local_path
+            if not self._should_process(rel_path, is_dir=False if can_read_file(item) else True):
+               return
+            
             if can_read_file(item):
                 with self._download_lock:
-                    local_path_str = str(local_path)
+                    local_path_str = str(sanitized_local_path)
                     if local_path_str in self._active_downloads:
                         return
                     self._active_downloads.add(local_path_str)
@@ -1941,9 +1978,9 @@ class DownloadManager:
                 try:
                     # before_download hook
                     self.plugin_manager.dispatch(
-                        "before_download", remote_item=item, local_path=local_path
+                        "before_download", remote_item=item, sanitized_local_path=sanitized_local_path
                     )
-                    if self.download_drive_item(item, local_path, remote_path=remote_path):
+                    if self.download_drive_item(item, local_path):
                         # download_drive_item returns True for both completed and
                         # skipped files; check the recorded status to avoid
                         # logging "download_success" for a file that was skipped.
@@ -1956,13 +1993,13 @@ class DownloadManager:
                             self.logger.info(json.dumps({
                                 "event": "download_success",
                                 "file": getattr(item, 'name', 'unknown'),
-                                "path": str(local_path)
+                            "path": str(local_path)
                             }))
                     else:
                         self.logger.error(json.dumps({
                             "event": "download_failed",
                             "file": getattr(item, 'name', 'unknown'),
-                            "path": str(local_path)
+                            "path": str(sanitized_local_path)
                         }))
                 finally:
                     with self._download_lock:
@@ -2132,7 +2169,8 @@ class DownloadManager:
 
         # Initialise version manager for this download session
         self.root_path = local_path_obj
-        self.version_manager = VersionManager(local_path_obj)
+        if self.archive_files:
+            self.version_manager = VersionManager(local_path_obj)
         # Sync state lives in the destination root; a missing or corrupt file
         # simply yields an empty state, i.e. first-run behaviour.
         self.sync_state = SyncState(local_path_obj)
@@ -2326,6 +2364,10 @@ class DownloadManager:
             return True
 
         # Include logic: if include list empty -> include all; else must match one
+        # add this to get thru the top level?
+        if path_str == '.':
+            return True
+
         if not self.include_patterns:
             return True
         return any(fnmatch(path_str, pat) for pat in self.include_patterns)

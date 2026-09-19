@@ -4,6 +4,8 @@ import argparse
 from importlib import import_module
 from pathlib import Path
 
+from boolparser import BooleanAction
+
 # ---------------------------------------------------------------------------
 # Import DownloadManager whether this script is executed as a module inside
 # the ifetch package or run directly via `python ifetch/cli.py`.
@@ -146,6 +148,7 @@ def main(argv=None):
         dest='profile_file',
         help='Custom path to a profile JSON file (overrides default ~/.ifetch_profiles.json)'
     )
+    
 
     parser.add_argument(
         '--region',
@@ -280,8 +283,41 @@ def main(argv=None):
              'report path (default: <local_path>/download_report.json). Requires the '
              'same icloud_path (remote root) and local_path as the original run.'
     )
+	
+    parser.add_argument(
+        '--archive',
+        #action='store_true',
+        action=BooleanAction, nargs='?', default=False, const=True,
+        dest='archive_files',
+        #default='false',
+        help='enable archiving of files for file versioning & rollback features'
+    )
+    parser.set_defaults(archive_files=False)
 
-    add_notification_arguments(parser)
+        '--use-delta-updates',
+        #action='store_true',
+        action=BooleanAction, nargs='?', default=False, const=True,
+        dest='use_delta_updates',
+        #default='false',
+        help='enable differential backups'
+    )
+    parser.set_defaults(use_delta_updates=False)
+
+    parser.add_argument(
+        '--resume-downloads',
+        #action='store_true',
+        action=BooleanAction, nargs='?', default=False, const=True,
+        dest='resume_downloads',
+        #default='false',
+        help='enable resumable downloads'
+    )
+    parser.set_defaults(resume_downloads=False)
+
+    parser.add_argument(
+        '--cookie-folder',
+        help='Custom path to cookie folder for authentication session management',
+        default=None
+    )
 
     args = parser.parse_args(argv)
 
@@ -298,7 +334,7 @@ def main(argv=None):
             parse_bwlimit(args.bwlimit)
         except BandwidthLimitError as exc:
             parser.error(str(exc))
-
+    
     try:
         # Create a progress banner
         print("=" * 70)
@@ -309,6 +345,10 @@ def main(argv=None):
         print(f"Parallel Workers: {args.max_workers}")
         if args.skip_existing:
             print("Skip-existing: ON (files already on disk will be left untouched)")
+        if args.cookie_folder:
+            print(f"Using custom cookie folder: {args.cookie_folder}")
+        else:
+            print(f"Using default cookie folder (or environment variable ICLOUD_COOKIE_PATH if set)")
         print("=" * 70)
 
         # Load profile patterns
@@ -354,6 +394,10 @@ def main(argv=None):
             password=password,
             bwlimit=args.bwlimit,
             skip_existing=args.skip_existing,
+            archive_files=args.archive_files,
+            use_delta_updates=args.use_delta_updates,
+            resume_downloads=args.resume_downloads,
+            cookie_folder=args.cookie_folder
         )
 
         two_factor = TwoFactorResolver(
@@ -380,6 +424,9 @@ def main(argv=None):
                 raise
             downloader.authenticate()
         print("Authentication successful!")
+
+        ### print('just authenticating. stop here')
+        ### sys.exit(86)
 
         # Perform the requested operation
         if args.retry_failed is not None:

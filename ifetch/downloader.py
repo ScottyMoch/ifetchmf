@@ -992,7 +992,9 @@ class DownloadManager:
         if max_retries is None:
             max_retries = self.max_retries
 
-        last_error = None
+        ## last_error = None
+        last_error: Optional[Exception] = None
+        
         current_item = item
         for attempt in range(max_retries):
             try:
@@ -1066,6 +1068,8 @@ class DownloadManager:
                     time.sleep(wait_time)
                     continue
                 raise  # Non-retryable error
+        if last_error is None:
+            raise RuntimeError("Download open retry loop completed without an error")
         raise last_error  # All retries exhausted
 
     def _can_fast_skip(self, item: Any, local_path: Path) -> bool:
@@ -1303,7 +1307,7 @@ class DownloadManager:
         item: Any,
         local_path: Path,
         temp_path: Path,
-        tracker: DownloadTracker,
+        tracker: DownloadTracker|None,
     ) -> bool:
         """Create a genuinely empty local file for a zero-byte remote file.
 
@@ -1317,7 +1321,8 @@ class DownloadManager:
         with temp_path.open('wb'):
             pass
         temp_path.replace(local_path)
-        tracker.cleanup()
+        if tracker is not None:
+            tracker.cleanup()
 
         self.logger.info(json.dumps({
             "event": "empty_file_created",
@@ -1415,7 +1420,7 @@ class DownloadManager:
         response: Any,
         local_path: Path,
         temp_path: Path,
-        tracker: DownloadTracker,
+        tracker: DownloadTracker | None,
         remote_path: Optional[str] = None,
     ) -> bool:
         """Sequentially stream a response that carries no ``content-length``.
@@ -1443,8 +1448,9 @@ class DownloadManager:
             self.sync_state.invalidate(local_path)
 
         local_path.parent.mkdir(parents=True, exist_ok=True)
-        tracker.current_position = 0
-        tracker.cleanup()
+        if tracker is not None:
+            tracker.current_position = 0
+            tracker.cleanup()
 
         self.logger.info(json.dumps({
             "event": "unknown_length_stream",
@@ -1547,14 +1553,15 @@ class DownloadManager:
                 old_checksum = self.calculate_checksum(local_path)
                 rel_path = (
                     local_path.relative_to(self.root_path)
-                    if self.root_path else local_path.name
+                    if self.root_path else Path(local_path.name)
                 )
                 self.version_manager.record_version(rel_path, old_checksum, local_path)
             except Exception:
                 pass  # Non-fatal; continue with the download
 
         checksum, expanded = self._finalize_payload(item, local_path, temp_path)
-        tracker.cleanup()
+        if tracker:
+            tracker.cleanup()
 
         self.download_results.append(DownloadStatus(
             path=str(local_path),
@@ -1667,7 +1674,7 @@ class DownloadManager:
                 stale_package_dir = local_path.is_dir()
 				
                 if self.use_delta_updates:
-                	existing_chunks = self.chunker.get_file_chunks(local_path)
+                    existing_chunks = self.chunker.get_file_chunks(local_path)
                 else:
                     existing_chunks = [0,total_size - 1]    # the entire file
 
@@ -1675,16 +1682,18 @@ class DownloadManager:
                     response, local_path, force=self.force or stale_package_dir
                 )
 
-				# Unknown remote length -> ranged requests are impossible.
-                # Stream the whole body sequentially instead of silently
-                # concluding "nothing to do".
-                return self._download_unknown_length(
+                if changed_ranges is None:
+                    # Unknown remote length -> ranged requests are impossible.
+                    # Stream the whole body sequentially instead of silently
+                    # concluding "nothing to do".
+                    return self._download_unknown_length(
                         item, response, local_path, temp_path, tracker,
                         remote_path=remote_path,
-                )
+                    )
 
                 changed_ranges = self._merge_ranges(changed_ranges)
 
+                if tracker is not None:
                     if tracker.current_position > 0:
                         resumed_ranges = []
                         for start, end in changed_ranges:
@@ -1708,8 +1717,9 @@ class DownloadManager:
                         "total_size": total_size,
                         "action": "forcing_full_download",
                     }))
-                    tracker.current_position = 0
-                    tracker.cleanup()
+                    if tracker is not None:
+                        tracker.current_position = 0
+                        tracker.cleanup()
                     changed_ranges = self._merge_ranges(
                         self.chunker._build_ranges(total_size)
                     )
@@ -1753,7 +1763,8 @@ class DownloadManager:
                 # attempt that left no record is the one worth counting.
                 self.journal.begin(
                     local_path, total_bytes=total_size, remote_path=remote_path,
-                    resume_from=tracker.current_position,
+                    #resume_from=tracker.current_position,
+                    resume_from=0 if tracker is None else tracker.current_position
                 )
 
                 # Create parent directories if they don't exist
@@ -1773,7 +1784,7 @@ class DownloadManager:
                 if local_path.exists() and self.version_manager:
                     try:
                         old_checksum = self.calculate_checksum(local_path)
-                        rel_path = local_path.relative_to(self.root_path) if self.root_path else local_path.name
+                        rel_path = local_path.relative_to(self.root_path) if self.root_path else Path(local_path.name)
                         self.version_manager.record_version(rel_path, old_checksum, local_path)
                     except Exception:
                         pass  # Non-fatal; continue with download
@@ -1821,7 +1832,7 @@ class DownloadManager:
                     self.journal.fail(
                         local_path,
                         "the temporary file was empty or missing after the transfer",
-                        bytes_done=tracker.current_position,
+                        bytes_done=0 if tracker is None else tracker.current_position,
                     )
                     return False
 
@@ -1870,7 +1881,7 @@ class DownloadManager:
             # written if this run finishes, so a killed run would otherwise
             # take every record of what failed with it.
             self.journal.fail(
-                local_path, str(e), bytes_done=tracker.current_position,
+                local_path, str(e), bytes_done=0 if tracker is None else tracker.current_position,
             )
             error_str = str(e)
             is_shared_file_error = any(x in error_str.lower() for x in [
@@ -2101,7 +2112,12 @@ class DownloadManager:
         if not self.api:
             self.authenticate()
 
-        shared_root = getattr(self.api.drive, "shared", None)
+        api = self.api
+        if api is None:
+            self.logger.error(json.dumps({"event": "shared_listing_error", "error": "Authentication failed"}))
+            return
+
+        shared_root = getattr(api.drive, "shared", None)
         if not shared_root:
             self.logger.info(json.dumps({"event": "no_shared_items"}))
             return

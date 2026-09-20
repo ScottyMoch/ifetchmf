@@ -294,6 +294,7 @@ def main(argv=None):
     )
     parser.set_defaults(archive_files=False)
 
+    parser.add_argument(
         '--use-delta-updates',
         #action='store_true',
         action=BooleanAction, nargs='?', default=False, const=True,
